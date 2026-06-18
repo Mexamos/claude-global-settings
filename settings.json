@@ -1,0 +1,18 @@
+{
+  "enabledPlugins": {
+    "common@blockchain-dev-plugins": true
+  },
+  "effortLevel": "xhigh",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME\"/.claude/hooks/verify-before-done.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
