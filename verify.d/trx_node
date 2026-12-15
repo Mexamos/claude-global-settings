@@ -1,0 +1,3 @@
+npx tsc --noEmit -p .
+npx eslint "src/**/*.ts"
+npm run test

@@ -12,7 +12,9 @@ set -u
 
 # --- Tunables (override via environment) -----------------------------------
 MAX_VERIFY_ATTEMPTS="${VERIFY_HOOK_MAX_ATTEMPTS:-3}"   # bounded re-verify retries
-VERIFY_TIMEOUT="${VERIFY_HOOK_TIMEOUT:-300}"           # seconds; portable watchdog
+VERIFY_TIMEOUT="${VERIFY_HOOK_TIMEOUT:-300}"           # seconds per command; portable watchdog
+PREPARE_TIMEOUT="${VERIFY_HOOK_PREPARE_TIMEOUT:-1800}"
+VERIFY_DIR="${VERIFY_HOOK_COMMANDS_DIR:-$HOME/.claude/verify.d}"
 STATE_DIR="${VERIFY_HOOK_STATE_DIR:-${TMPDIR:-/tmp}/claude-verify-hook}"
 
 # Sanitize numeric tunables so later integer comparisons never leak a shell
@@ -25,6 +27,10 @@ case "$VERIFY_TIMEOUT" in
     ''|*[!0-9]*) VERIFY_TIMEOUT=300 ;;
 esac
 [ "$VERIFY_TIMEOUT" -lt 1 ] 2>/dev/null && VERIFY_TIMEOUT=300
+case "$PREPARE_TIMEOUT" in
+    ''|*[!0-9]*) PREPARE_TIMEOUT=1800 ;;
+esac
+[ "$PREPARE_TIMEOUT" -lt 1 ] 2>/dev/null && PREPARE_TIMEOUT=1800
 
 # --- Read the Stop event JSON from stdin -----------------------------------
 STDIN_JSON="$(cat 2>/dev/null || true)"
@@ -160,6 +166,37 @@ run_with_timeout() {
     return "$_rc"
 }
 
+state_fingerprint_stream() {
+    printf 'env %s\n' "$VERIFY_ENV_KEY"
+    shasum -a 256 "$COMMANDS_FILE" "$PREPARE_FILE"
+    xargs -0 shasum -a 256 <"$1"
+    [ -f "$INPUTS_FILE" ] || return 0
+    while IFS= read -r _fp_in || [ -n "$_fp_in" ]; do
+        case "$_fp_in" in
+            *[![:space:]]*) ;;
+            *) continue ;;
+        esac
+        if [ -f "$_fp_in" ]; then
+            shasum -a 256 "$_fp_in"
+        else
+            printf 'missing %s\n' "$_fp_in"
+        fi
+    done <"$INPUTS_FILE"
+}
+
+state_fingerprint() {
+    [ -n "${VERIFY_ENV_KEY:-}" ] || return 0
+    command -v shasum >/dev/null 2>&1 || return 0
+    _fp_files="$STATE_DIR/fpfiles_${SAFE_SESSION}_${SAFE_PROJECT}.$$"
+    if ! git ls-files -z -c -o --exclude-standard >"$_fp_files" 2>/dev/null; then
+        rm -f "$_fp_files" 2>/dev/null || true
+        return 0
+    fi
+    _fp="$(state_fingerprint_stream "$_fp_files" 2>/dev/null | shasum -a 256 | cut -c1-64)"
+    rm -f "$_fp_files" 2>/dev/null || true
+    printf '%s' "$_fp"
+}
+
 # --- 1) Loop prevention: if this Stop fired because a previous Stop hook
 #        blocked, exit 0 immediately (canonical pattern). ---------------------
 if [ "$STOP_HOOK_ACTIVE" = "true" ]; then
@@ -199,19 +236,15 @@ if [ -z "$(git status --porcelain 2>/dev/null)" ]; then
     allow
 fi
 
-# --- Discover the per-project verify entrypoint (language-agnostic) --------
-#   1. executable  PROJECT/.claude/verify
-#   2. `make verify` IF a 'verify' target exists in a Makefile
-#   3. none -> at most one soft, non-blocking reminder per session, then allow.
-VERIFY_KIND=""          # "script" | "make" | ""
-VERIFY_SCRIPT="$PROJECT_DIR/.claude/verify"
-if [ -f "$VERIFY_SCRIPT" ] && [ -x "$VERIFY_SCRIPT" ]; then
-    VERIFY_KIND="script"
-elif [ -f "$PROJECT_DIR/Makefile" ] || [ -f "$PROJECT_DIR/makefile" ] || [ -f "$PROJECT_DIR/GNUmakefile" ]; then
-    # -n = dry run: detects a 'verify' target without executing its recipe.
-    if make -n verify >/dev/null 2>&1; then
-        VERIFY_KIND="make"
-    fi
+# --- Per-service command set: $VERIFY_DIR/<git top-level basename>, one shell
+#     command per line, run in order from the repo root. None -> at most one
+#     soft, non-blocking reminder per session, then allow.
+SERVICE_NAME="$(basename "$PROJECT_DIR")"
+COMMANDS_FILE="$VERIFY_DIR/$SERVICE_NAME"
+INPUTS_FILE="$VERIFY_DIR/$SERVICE_NAME.inputs"
+HAS_COMMANDS=""
+if [ -f "$COMMANDS_FILE" ] && grep -q '[^[:space:]]' "$COMMANDS_FILE" 2>/dev/null; then
+    HAS_COMMANDS="yes"
 fi
 
 # --- Per-session state -----------------------------------------------------
@@ -227,6 +260,7 @@ SAFE_PROJECT="$(printf '%s' "$PROJECT_DIR" | tr -c 'A-Za-z0-9._-' '_')"
 ATTEMPT_FILE="$STATE_DIR/attempts_${SAFE_SESSION}_${SAFE_PROJECT}"
 REMINDER_FILE="$STATE_DIR/reminded_${SAFE_SESSION}_${SAFE_PROJECT}"
 GAVEUP_FILE="$STATE_DIR/gaveup_${SAFE_SESSION}_${SAFE_PROJECT}"
+VERIFIED_FILE="$STATE_DIR/verified_${SAFE_SESSION}_${SAFE_PROJECT}"
 RUN_OUT_FILE="$STATE_DIR/out_${SAFE_SESSION}_${SAFE_PROJECT}.$$"
 
 # Sticky give-up: once the gate was released this session+project, stay released
@@ -236,12 +270,12 @@ if [ -f "$GAVEUP_FILE" ]; then
 fi
 
 # --- No entrypoint: at most one non-blocking reminder per session, then allow.
-if [ -z "$VERIFY_KIND" ]; then
+if [ -z "$HAS_COMMANDS" ]; then
     if [ -f "$REMINDER_FILE" ]; then
         allow
     fi
     : > "$REMINDER_FILE" 2>/dev/null || true
-    allow_with_context "verify-before-done: code changed but no verify entrypoint was found (expected an executable .claude/verify script or a 'make verify' target). Skipping verification for this project. Add one so changes are auto-verified."
+    allow_with_context "verify-before-done: code changed but service '$SERVICE_NAME' has no verify command set ($COMMANDS_FILE, one shell command per line). Skipping verification for this project."
 fi
 
 # --- Bounded retries -------------------------------------------------------
@@ -259,20 +293,68 @@ if [ "$ATTEMPTS" -ge "$MAX_VERIFY_ATTEMPTS" ]; then
     allow_with_context "verify-before-done WARNING: verification still failing after $ATTEMPTS attempts. Gate released for the rest of this session; changes were NOT verified — please verify manually."
 fi
 
-# --- Run the verify entrypoint under the portable watchdog -----------------
-if [ "$VERIFY_KIND" = "script" ]; then
-    run_with_timeout "$VERIFY_TIMEOUT" "$VERIFY_SCRIPT"
+RC=0
+FAILED_CMD=""
+VERIFY_OUT=""
+PREPARE_FILE="$VERIFY_DIR/$SERVICE_NAME.prepare"
+unset VERIFY_ENV_KEY
+if [ -f "$PREPARE_FILE" ]; then
+    VERIFY_ENV_FILE="$STATE_DIR/env_${SAFE_SESSION}_${SAFE_PROJECT}.$$"
+    export VERIFY_ENV_FILE
+    rm -f "$VERIFY_ENV_FILE" 2>/dev/null || true
+    run_with_timeout "$PREPARE_TIMEOUT" sh "$PREPARE_FILE" </dev/null
     RC=$?
-else
-    run_with_timeout "$VERIFY_TIMEOUT" make verify
-    RC=$?
+    if [ "$RC" -eq 0 ] && [ -f "$VERIFY_ENV_FILE" ]; then
+        while IFS= read -r _env_line || [ -n "$_env_line" ]; do
+            case "$_env_line" in
+                [A-Za-z_]*=*)
+                    _env_name="${_env_line%%=*}"
+                    case "$_env_name" in
+                        *[!A-Za-z0-9_]*) continue ;;
+                    esac
+                    export "$_env_name=${_env_line#*=}"
+                    ;;
+            esac
+        done < "$VERIFY_ENV_FILE"
+    elif [ "$RC" -ne 0 ]; then
+        FAILED_CMD="prepare ($PREPARE_FILE)"
+        FAILED_TIMEOUT="$PREPARE_TIMEOUT"
+        VERIFY_OUT="$(cat "$RUN_OUT_FILE" 2>/dev/null)"
+    fi
+    rm -f "$VERIFY_ENV_FILE" 2>/dev/null || true
 fi
 
-VERIFY_OUT="$(cat "$RUN_OUT_FILE" 2>/dev/null)"
+FP_BEFORE=""
+if [ "$RC" -eq 0 ]; then
+    FP_BEFORE="$(state_fingerprint)"
+    if [ -n "$FP_BEFORE" ] && [ "$(cat "$VERIFIED_FILE" 2>/dev/null)" = "$FP_BEFORE" ]; then
+        rm -f "$ATTEMPT_FILE" "$RUN_OUT_FILE" 2>/dev/null || true
+        allow
+    fi
+fi
+
+# --- Run the service's commands in order under the watchdog; stop at the
+#     first failure. -----------------------------------------------------------
+[ "$RC" -eq 0 ] && while IFS= read -r VERIFY_CMD || [ -n "$VERIFY_CMD" ]; do
+    case "$VERIFY_CMD" in
+        *[![:space:]]*) ;;
+        *) continue ;;
+    esac
+    run_with_timeout "$VERIFY_TIMEOUT" sh -c "$VERIFY_CMD" </dev/null
+    RC=$?
+    if [ "$RC" -ne 0 ]; then
+        FAILED_CMD="$VERIFY_CMD"
+        VERIFY_OUT="$(cat "$RUN_OUT_FILE" 2>/dev/null)"
+        break
+    fi
+done < "$COMMANDS_FILE"
 rm -f "$RUN_OUT_FILE" 2>/dev/null || true
 
 if [ "$RC" -eq 0 ]; then
     rm -f "$ATTEMPT_FILE" 2>/dev/null || true
+    if [ -n "$FP_BEFORE" ] && [ "$(state_fingerprint)" = "$FP_BEFORE" ]; then
+        printf '%s' "$FP_BEFORE" > "$VERIFIED_FILE" 2>/dev/null || true
+    fi
     allow
 fi
 
@@ -285,14 +367,14 @@ fi
 VERIFY_TAIL="$(printf '%s' "$VERIFY_OUT" | tail -n 100)"
 
 if [ "$RC" -eq 124 ]; then
-    block "verify-before-done: the project verify command TIMED OUT after ${VERIFY_TIMEOUT}s (attempt $ATTEMPTS/$MAX_VERIFY_ATTEMPTS). Investigate why it hangs, then finish again to re-verify.
+    block "verify-before-done: '$FAILED_CMD' TIMED OUT after ${FAILED_TIMEOUT:-$VERIFY_TIMEOUT}s (service $SERVICE_NAME, attempt $ATTEMPTS/$MAX_VERIFY_ATTEMPTS). Investigate why it hangs, then finish again to re-verify.
 
 --- verify output (last 100 lines) ---
 $VERIFY_TAIL
 --- end verify output ---"
 fi
 
-block "verify-before-done: verification FAILED (exit $RC, attempt $ATTEMPTS/$MAX_VERIFY_ATTEMPTS). Fix the issues below, then finish again to re-verify.
+block "verify-before-done: '$FAILED_CMD' FAILED (exit $RC, service $SERVICE_NAME, attempt $ATTEMPTS/$MAX_VERIFY_ATTEMPTS). Fix the issues below, then finish again to re-verify.
 
 --- verify output (last 100 lines) ---
 $VERIFY_TAIL

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ENV_FILE="$HOME/.claude/.jira.env"
+if [ -f "$ENV_FILE" ]; then
+  set -a
+  . "$ENV_FILE"
+  set +a
+fi
+
+: "${JIRA_SITE:?set JIRA_SITE in ~/.claude/.jira.env}"
+
+req() {
+  if [ -z "${JIRA_EMAIL:-}" ] || [ -z "${JIRA_TOKEN:-}" ]; then
+    echo "jira: no credentials. Create $ENV_FILE with JIRA_EMAIL and JIRA_TOKEN" >&2
+    exit 78
+  fi
+  local method="$1" path="$2"; shift 2
+  curl -sS -X "$method" \
+    -u "$JIRA_EMAIL:$JIRA_TOKEN" \
+    -H 'Accept: application/json' \
+    -H 'Content-Type: application/json' \
+    "$@" "$JIRA_SITE$path"
+}
+
+pretty() { python3 -m json.tool 2>/dev/null || cat; }
+
+cmd="${1:-help}"; shift || true
+
+case "$cmd" in
+  issue)
+    key="$1"; shift || true
+    fields="${1:-summary,status,issuetype,assignee,reporter,priority,parent,labels,components,created,updated,description,comment}"
+    req GET "/rest/api/2/issue/$key?fields=$fields" | pretty
+    ;;
+  jql)
+    q=$(python3 -c 'import sys,urllib.parse;print(urllib.parse.urlencode({"jql":sys.argv[1],"maxResults":"50","fields":"summary,status,assignee,updated"}))' "$1")
+    out=$(req GET "/rest/api/2/search/jql?$q")
+    case "$out" in
+      *errorMessages*|*'"error"'*|"") out=$(req GET "/rest/api/2/search?$q") ;;
+    esac
+    printf '%s' "$out" | pretty
+    ;;
+  mine)
+    exec "$0" jql "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
+    ;;
+  comment)
+    key="$1"; body="$2"
+    req POST "/rest/api/2/issue/$key/comment" -d "$(python3 -c 'import json,sys;print(json.dumps({"body":sys.argv[1]}))' "$body")" | pretty
+    ;;
+  api)
+    path="$1"; shift || true
+    req "${JIRA_METHOD:-GET}" "$path" "$@" | pretty
+    ;;
+  whoami)
+    req GET "/rest/api/2/myself" | pretty
+    ;;
+  *)
+    cat <<'USAGE'
+jira issue <KEY> [fields]     issue with description and comments
+jira jql "<JQL>"              search
+jira mine                     my unresolved issues
+jira comment <KEY> "<text>"   add comment
+jira api <path>               raw REST call (JIRA_METHOD=POST to change verb)
+jira whoami                   check auth
+USAGE
+    ;;
+esac

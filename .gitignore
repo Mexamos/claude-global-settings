@@ -4,3 +4,8 @@
 !/settings.json
 !/commands/
 !/hooks/
+!/agents/
+!/bin/
+!/verify.d/
+/verify.d/node
+/verify.d/common

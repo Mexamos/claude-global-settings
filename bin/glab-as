@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+profile="${1:?usage: glab-as <profile> <glab args...>}"
+shift
+
+if ! token="$(security find-generic-password -s "glab-profile:${profile}" -w 2>/dev/null)"; then
+    echo "glab-as: no Keychain entry glab-profile:${profile}" >&2
+    exit 1
+fi
+
+GITLAB_TOKEN="${token}" exec glab "$@"

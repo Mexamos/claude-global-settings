@@ -1,0 +1,2 @@
+#!/bin/sh
+VERIFY_NODE_CACHE="${VERIFY_NODE_CACHE:-$HOME/.cache/claude-verify/ada_node}" exec sh "$HOME/.claude/verify.d/node.prepare" "$@"

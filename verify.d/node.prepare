@@ -1,0 +1,147 @@
+#!/bin/sh
+set -u
+
+ROOT="$(pwd)"
+CACHE="${VERIFY_NODE_CACHE:-$HOME/.cache/claude-verify/node}"
+KEEP="${VERIFY_NODE_KEEP_VENVS:-4}"
+LOCK_WAIT="${VERIFY_NODE_LOCK_WAIT:-1800}"
+MODE="${1:-prepare}"
+
+log() { printf 'node.prepare: %s\n' "$1" >&2; }
+die() { log "$1"; exit 1; }
+
+sha() { shasum -a 256 | cut -c1-16; }
+
+DOCKERFILE="$ROOT/.ci/Dockerfile"
+[ -f "$DOCKERFILE" ] || die "no .ci/Dockerfile, cannot tell the Python version"
+PY_MM="$(sed -n 's/^FROM[[:space:]]\{1,\}python:\([0-9]\{1,\}\.[0-9]\{1,\}\).*/\1/p' "$DOCKERFILE" | head -n 1)"
+[ -n "$PY_MM" ] || die "no 'FROM python:X.Y' in .ci/Dockerfile"
+SETUPTOOLS_PIN="$(grep -o 'setuptools==[0-9][0-9.]*' "$DOCKERFILE" | head -n 1)"
+
+if [ -f "$ROOT/requirements_dev.txt" ]; then
+    REQ_MAIN="$ROOT/requirements_dev.txt"
+elif [ -f "$ROOT/requirements.txt" ]; then
+    REQ_MAIN="$ROOT/requirements.txt"
+else
+    die "no requirements.txt"
+fi
+
+REQ_DIGEST="$(cat "$ROOT"/requirements*.txt 2>/dev/null | sha)"
+
+if [ "$MODE" = "--key" ]; then
+    printf '%s %s %s\n' "$PY_MM" "$SETUPTOOLS_PIN" "$REQ_DIGEST"
+    exit 0
+fi
+
+find_python() {
+    _v="$(ls "$HOME/.pyenv/versions" 2>/dev/null | grep "^$PY_MM\.[0-9][0-9]*$" | sort -t. -k3 -n | tail -n 1)"
+    if [ -n "$_v" ] && [ -x "$HOME/.pyenv/versions/$_v/bin/python$PY_MM" ]; then
+        printf '%s\n' "$HOME/.pyenv/versions/$_v/bin/python$PY_MM"
+        return 0
+    fi
+    for _c in "/opt/homebrew/bin/python$PY_MM" "/usr/local/bin/python$PY_MM"; do
+        if [ -x "$_c" ]; then
+            printf '%s\n' "$_c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+PY="$(find_python)"
+if [ -z "$PY" ]; then
+    command -v pyenv >/dev/null 2>&1 || die "Python $PY_MM not found and pyenv is not available"
+    log "installing Python $PY_MM with pyenv"
+    pyenv install -s "$PY_MM" >&2 || die "pyenv install $PY_MM failed"
+    PY="$(find_python)" || die "Python $PY_MM still not found after pyenv install"
+fi
+PY_FULL="$("$PY" -c 'import sys; print(sys.version.split()[0])')" || die "cannot run $PY"
+
+KEY="$(printf '%s\n%s\n%s\n' "$PY_FULL" "$SETUPTOOLS_PIN" "$REQ_DIGEST" | sha)"
+VENV="$CACHE/venvs/$KEY"
+mkdir -p "$CACHE/venvs" || die "cannot create $CACHE"
+
+LOCK="$CACHE/lock"
+_waited=0
+while ! mkdir "$LOCK" 2>/dev/null; do
+    _owner="$(cat "$LOCK/pid" 2>/dev/null)"
+    if [ -n "$_owner" ] && ! kill -0 "$_owner" 2>/dev/null; then
+        rm -rf "$LOCK"
+        continue
+    fi
+    [ "$_waited" -ge "$LOCK_WAIT" ] && die "lock $LOCK held for ${LOCK_WAIT}s by pid ${_owner:-?}"
+    sleep 2
+    _waited=$((_waited + 2))
+done
+printf '%s' "$$" > "$LOCK/pid"
+trap 'rm -rf "$LOCK"' EXIT INT TERM
+
+resolve_git_deps() {
+    grep -hE '^[[:space:]]*git\+' "$ROOT"/requirements*.txt 2>/dev/null | sort -u | while IFS= read -r _line; do
+        _url="$(printf '%s' "$_line" | sed -n 's/^[[:space:]]*git+\(.*\.git\)@\([^#[:space:]]*\).*/\1/p')"
+        _ref="$(printf '%s' "$_line" | sed -n 's/^[[:space:]]*git+\(.*\.git\)@\([^#[:space:]]*\).*/\2/p')"
+        [ -n "$_url" ] || continue
+        case "$_ref" in
+            *[!0-9a-f]*|'') _sha="$(git ls-remote "$_url" "$_ref" "refs/tags/$_ref^{}" 2>/dev/null | tail -n 1 | cut -f1)" ;;
+            *) _sha="$_ref" ;;
+        esac
+        printf '%s\t%s\n' "${_sha:-unresolved}" "$_line"
+    done
+}
+
+GIT_DEPS="$(resolve_git_deps)"
+STATUS="reused"
+
+if [ ! -f "$VENV/.complete" ]; then
+    rm -rf "$VENV"
+    log "building venv for Python $PY_FULL ${SETUPTOOLS_PIN:-setuptools unpinned} from $(basename "$REQ_MAIN")"
+    "$PY" -m venv "$VENV" >&2 || die "venv creation failed"
+    if [ -n "$SETUPTOOLS_PIN" ]; then
+        "$VENV/bin/python" -m pip install -q --upgrade pip wheel "$SETUPTOOLS_PIN" >&2 || die "pip/wheel/setuptools install failed"
+    else
+        "$VENV/bin/python" -m pip install -q --upgrade pip wheel >&2 || die "pip/wheel install failed"
+    fi
+    (cd "$ROOT" && "$VENV/bin/python" -m pip install -q -r "$REQ_MAIN") >&2 || die "pip install -r $(basename "$REQ_MAIN") failed"
+    printf '%s\n' "$GIT_DEPS" > "$VENV/.git-deps"
+    : > "$VENV/.complete"
+    STATUS="built"
+else
+    _changed=""
+    _tab="$(printf '\t')"
+    while IFS="$_tab" read -r _sha _line; do
+        [ -n "$_line" ] || continue
+        [ "$_sha" = "unresolved" ] && continue
+        if ! grep -qF "$_sha$_tab$_line" "$VENV/.git-deps" 2>/dev/null; then
+            log "git dependency moved to $_sha: $_line"
+            (cd "$ROOT" && "$VENV/bin/python" -m pip install -q --force-reinstall --no-deps "$_line") >&2 || die "reinstall failed: $_line"
+            _changed="yes"
+        fi
+    done <<EOF
+$GIT_DEPS
+EOF
+    if [ -n "$_changed" ]; then
+        (cd "$ROOT" && "$VENV/bin/python" -m pip install -q -r "$REQ_MAIN") >&2 || die "pip install -r $(basename "$REQ_MAIN") failed"
+        printf '%s\n' "$GIT_DEPS" > "$VENV/.git-deps"
+        STATUS="updated"
+    fi
+fi
+
+: > "$VENV/.last_used"
+
+ls -t "$CACHE"/venvs/*/.last_used 2>/dev/null | tail -n +"$((KEEP + 1))" | while IFS= read -r _old; do
+    _dir="$(dirname "$_old")"
+    [ "$_dir" = "$VENV" ] && continue
+    case "$_dir" in
+        "$CACHE"/venvs/*) rm -rf "$_dir" ;;
+    esac
+done
+
+ENV_KEY=""
+if [ -f "$VENV/.git-deps" ] && ! cut -f1 "$VENV/.git-deps" | grep -qx unresolved; then
+    ENV_KEY="$({ printf '%s\n' "$VENV"; cat "$VENV/.git-deps"; } | sha)"
+fi
+
+log "$STATUS: Python $PY_FULL, ${SETUPTOOLS_PIN:-setuptools unpinned}, venv $VENV"
+printf 'VERIFY_PY=%s\n' "$VENV/bin/python"
+[ -n "${VERIFY_ENV_FILE:-}" ] && printf 'VERIFY_PY=%s\nVERIFY_ENV_KEY=%s\n' "$VENV/bin/python" "$ENV_KEY" > "$VERIFY_ENV_FILE"
+exit 0

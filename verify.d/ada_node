@@ -1,0 +1,3 @@
+"$VERIFY_PY" -m flake8 *.py tests/
+"$VERIFY_PY" -m pylint *.py
+TEST_DB_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:6620/ada_node_test "$VERIFY_PY" -m pytest -q -p no:cacheprovider
