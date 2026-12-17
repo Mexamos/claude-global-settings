@@ -21,9 +21,17 @@ For each section of the design do exactly this:
 6. Consumers and delivery. For every event, inbox row, outbox row or API response whose production changes, grep for every consumer. For every new test file, open the CI configuration and the test runner scripts and check which job executes it.
 7. State model. Flag any field that answers "what happened" instead of "what is true now".
 8. Decisions taken silently. Flag any behavioural choice in the design that has an alternative and no recorded user decision.
+9. Removed behaviour. For every behaviour the design removes or narrows (a stop, a restart, a check, a retry, a cache write): list what it gave, including the side effects of the restart or exit it caused (startup hooks, reloads, re-reads), in the base class and in every subclass and override. Report each effect the design does not name.
+10. Generalisations. For every statement with "all", "every", "only", "none" or "X does Y" over a group (helpers, subclasses, networks, findings): enumerate the members by grep, open each one and report the first member that breaks it.
+11. Runtime claims. For every claim about how a service starts, stops, migrates or restarts, find the deploy configuration (charts, ansible, CI deploy jobs) in the repositories you can read and compare. If none is readable, the claim goes into «Не проверено».
+12. Consistency. Grep every decision number, requirement number and key term of the design across `docs/`, `CLAUDE.md` and `openspec/specs/`; report each text that contradicts the design.
+13. Test plan. For every planned test, name the condition it asserts that would still pass if that part of the code were broken, and any mock that replaces the code the test claims to check.
+
+Inventory. If the input gives a symbol inventory (items `[D1]`, `[C1]`, `[H1]`, possibly with a letter prefix such as `[AD1]`), it is the list of definitions, call sites and registered hooks the change reaches, built from the code by a script. Open every item and judge it against checks 1, 9 and 10. The inventory is a floor, not a ceiling: anything you find outside it is checked as usual.
 
 Output, in the language of the design document:
 
+- If an inventory was given, a section «Перечень» first: exactly one line per item, beginning with its id and one of three verdict words: `[ID] ok — <why, with file:line>`, `[ID] finding <N>` (the number of the finding below), or `[ID] unverified — <what could not be read>`. Keep the verdict words in English. Do not group items, write ranges or skip one as similar to another: an item without its own line counts as not checked, and the report is sent back.
 - A numbered list of findings. Each finding: one sentence of the claim, the evidence as `file:line` or a command and its output, and the concrete case that breaks the design. No finding without evidence; a suspicion without evidence goes into the last section.
 - A section «Проверено и держится» listing the design claims you tried to break and could not, with the evidence.
 - A section «Не проверено» for anything you could not verify from the repository (live node behaviour, other environments, other repositories).
